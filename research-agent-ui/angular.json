@@ -23,7 +23,12 @@
           },
           "configurations": {
             "production": {
-              "budgets": [{ "type": "initial", "maximumWarning": "520kb" }],
+              // Budget (post-review-hardening C5 decision): raised 520kb -> 600kb. The class-scoped dark
+              // scheme is a full second Material theme in the initial CSS sheet (~39 kB, retained decision —
+              // splitting it into a second stylesheet was explicitly out of scope in openspec/changes/
+              // post-review-hardening). Measured after that decision: 574 kB initial (≈100 kB gz). Lower it
+              // again if the sheet shrinks.
+              "budgets": [{ "type": "initial", "maximumWarning": "600kb" }],
               "outputHashing": "all"
             },
             "development": {

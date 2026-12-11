@@ -68,3 +68,16 @@ jobs:
       - name: Build Angular application
         working-directory: research-agent-ui
         run: npm run build
+
+      # Material token-name gate (openspec/changes/post-review-hardening C1/C3): every --mdc-*/--mat-*
+      # custom property used in app sources must exist in @angular/material — invented names are
+      # silent no-ops, and three of them shipped in PR #16 before this gate existed.
+      - name: Check Material token names
+        working-directory: research-agent-ui
+        run: node scripts/check-material-tokens.mjs
+
+      # Karma unit tests, headless Chrome (post-review-hardening C8 / add-ui-tests):
+      # step-label vocabulary, status hints, aria contract, resume step identity.
+      - name: Run Angular unit tests
+        working-directory: research-agent-ui
+        run: npm run test

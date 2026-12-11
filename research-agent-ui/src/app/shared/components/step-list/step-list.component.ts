@@ -1,8 +1,9 @@
-import { Component, input, ViewEncapsulation } from '@angular/core';
+import { Component, inject, input, ViewEncapsulation } from '@angular/core';
 import { MatCardModule } from '@angular/material/card';
 import { MatIconModule } from '@angular/material/icon';
 import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MarkdownModule } from 'ngx-markdown';
+import { ResearchService } from '../../../core/services/research.service';
 
 @Component({
   selector: 'step-list',
@@ -13,7 +14,10 @@ import { MarkdownModule } from 'ngx-markdown';
       <mat-card-header><mat-card-title>Research Steps</mat-card-title></mat-card-header>
       <mat-card-content>
         @if (steps().length > 0) {
-          <ol class="step-list">
+          <!-- Polite live region: step transitions (status changes, new descriptions) are
+               announced without interrupting the screen reader (C6, via the service contract). -->
+          <ol class="step-list" role="status" aria-live="polite" aria-atomic="false"
+              [attr.aria-label]="researchService.ariaLabelFor('steps')">
             @for (step of steps(); track step.stepNumber) {
               <li class="step-item" [class.active]="activeStepIndex() === step.stepNumber - 1">
                 <span class="step-number">{{ step.stepNumber }}</span>
@@ -103,6 +107,7 @@ import { MarkdownModule } from 'ngx-markdown';
   `]
 })
 export class StepListComponent {
+  readonly researchService = inject(ResearchService);
   steps = input.required<any[]>();
   activeStepIndex = input(-1);
 }

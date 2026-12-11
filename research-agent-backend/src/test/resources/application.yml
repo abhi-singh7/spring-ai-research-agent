@@ -33,6 +33,7 @@ spring.ai.sse.timeout: 30000
 # JWT authentication for tests (mirrors src/main/resources/application.yml)
 app:
   security:
+    allow-dev-secret: true   # tests keep the dev secret; the boot guard (JwtSecretGuard) must not fire
     jwt:
       secret: test-only-jwt-secret-32-bytes-minimum!!
       expiration-seconds: 3600

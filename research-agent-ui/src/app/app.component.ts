@@ -116,12 +116,13 @@ import { ThemeService } from './core/services/theme.service';
     }
     mat-toolbar .theme-opt {
       /* Icon-only text button: square hit area, no label, glyph centred. Material's text
-         button defaults a 64px min-inline-size (for its label); zeroing that token is
-         what makes an icon-only button square. The state layer stays brand-tinted. */
+         button defaults a 64px min-inline-size (for its label); zeroing the CSS property is
+         what makes an icon-only button square. (post-review-hardening C2: the invented
+         "mdc-text-button-min-inline-size" token this replaces exists in no Material release.)
+         The state layer stays brand-tinted. */
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      --mdc-text-button-min-inline-size: 0px;
       min-inline-size: 0;
       width: 30px;
       height: 30px;
@@ -143,7 +144,10 @@ import { ThemeService } from './core/services/theme.service';
        Material's "selected segment" affordance. primary/on-primary is used rather than
        the container pair because M3's primary-container is too close to the toolbar
        surface in the dark scheme. The glyph inherits, it is painted with currentColor. */
-    mat-toolbar .theme-selected {
+    /* Double class (.theme-opt.theme-selected) pins the specificity above Material's own
+       button-base class combinations, so a future brand/appearance class on mat-button
+       cannot un-paint the selected segment (post-review-hardening C9). */
+    mat-toolbar .theme-opt.theme-selected {
       --mdc-text-button-label-text-color: var(--rp-on-primary);
       color: var(--rp-on-primary);
       background-color: var(--rp-primary);

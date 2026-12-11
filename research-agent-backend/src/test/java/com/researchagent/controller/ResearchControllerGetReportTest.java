@@ -72,13 +72,14 @@ class ResearchControllerGetReportTest {
     }
 
     @Test
-    void getReport_shouldReturnBadRequestWhenSessionNotFound() throws Exception {
-        // Given: session does not exist
+    void getReport_shouldReturnNotFoundWhenSessionNotFound() throws Exception {
+        // Given: session does not exist — missing and foreign sessions share one 404 vocabulary
+        // (openspec/changes/post-review-hardening A6): a foreign id must never confirm existence.
         UUID nonExistentId = UUID.randomUUID();
         when(orchestratorService.getResearch(any(UUID.class))).thenReturn(null);
 
         mockMvc.perform(get("/api/research/{sessionId}/report", nonExistentId))
-            .andExpect(status().isBadRequest())
+            .andExpect(status().isNotFound())
             .andExpect(content().string(containsString("not found")));
     }
 

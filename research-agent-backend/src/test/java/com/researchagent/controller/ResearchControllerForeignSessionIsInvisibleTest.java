@@ -12,6 +12,8 @@ import org.springframework.test.web.servlet.MockMvc;
 import java.util.UUID;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -63,7 +65,17 @@ class ResearchControllerForeignSessionIsInvisibleTest {
         when(orchestratorService.getResearch(any(UUID.class))).thenReturn(foreignSession(UUID.randomUUID()));
 
         mockMvc.perform(get("/api/research/{sessionId}/report", UUID.randomUUID()))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void cancelResearch_foreignSession_returns404AndNeverCancels() throws Exception {
+        when(orchestratorService.getResearch(any(UUID.class))).thenReturn(foreignSession(UUID.randomUUID()));
+
+        mockMvc.perform(delete("/api/research/{sessionId}", UUID.randomUUID()))
+                .andExpect(status().isNotFound());
+
+        verify(orchestratorService, never()).cancelResearch(any(UUID.class));
     }
 
     @Test
@@ -74,6 +86,10 @@ class ResearchControllerForeignSessionIsInvisibleTest {
 
         mockMvc.perform(post("/api/research/{sessionId}/resume", UUID.randomUUID()))
                 .andExpect(status().isNotFound());
+
+        // The claim must never reach the orchestrator — a foreign FAILED session stays FAILED
+        // with its failure report intact (openspec/changes/post-review-hardening A7).
+        verify(orchestratorService, never()).resumeResearch(any(UUID.class));
     }
 
     @Test

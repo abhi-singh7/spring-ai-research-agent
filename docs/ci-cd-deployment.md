@@ -420,6 +420,16 @@ The actual deployment, three lines:
    daemon itself is a user service, so jobs inherit `XDG_RUNTIME_DIR` / the
    session bus address needed to talk to your user's systemd instance.
 
+**The restart step requires `/home/abhi/research-agent-deploy/.secret.jwt` to
+exist.** `JwtSecretGuard` refuses to boot when `JWT_SECRET` is unset (the jar
+would otherwise sign tokens with the repo's dev-only default, which anyone can
+forge). If the file is missing the deploy still *copies* the jar, but the
+health gate then fails: the unit goes `failed` and the journal names the reason
+(`REFUSING TO BOOT: app.security.jwt.secret is the shipped dev-only default…`).
+Fix: `umask 077 && echo "JWT_SECRET=$(openssl rand -base64 48 | tr -d '\n')" > /home/abhi/research-agent-deploy/.secret.jwt`,
+then `systemctl --user restart research-agent`. Rotating the secret only
+invalidates existing login tokens — users simply sign in again.
+
 ```yaml
       - name: Verify service is up
         run: |
@@ -460,6 +470,10 @@ WorkingDirectory=/home/abhi/research-agent-deploy
 ExecStart=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -Xmx1g -jar /home/abhi/research-agent-deploy/app.jar
 Restart=on-failure
 RestartSec=5
+SuccessExitStatus=143 TERM
+EnvironmentFile=-/home/abhi/research-agent-deploy/.secret.jwt
+Environment=FIRECRAWL_BASE_URL=http://localhost:3002
+Environment=LLM_MODEL=unsloth/LFM2.5-24B-A2B-GGUF:UD-Q3_K_XL
 
 [Install]
 WantedBy=default.target
@@ -471,11 +485,21 @@ WantedBy=default.target
 - `ExecStart` — absolute JDK path (no `PATH` surprises under systemd),
   `-Xmx1g` heap cap for a single-user app.
 - `Restart=on-failure` / `RestartSec=5` — crash → auto-restart after 5 s.
+- `SuccessExitStatus=143 TERM` — a graceful `systemctl stop` sends SIGTERM and
+  the JVM exits with code 143; without this, systemd records every normal stop
+  as a FAILURE (`failed`, `status=143` in journalctl), and the deploy health
+  gate reads a stop as a crash.
+- `EnvironmentFile=-…​/.secret.jwt` — the deployment secret (`JWT_SECRET=…`).
+  The `-` prefix keeps the unit startable without the file, but
+  `JwtSecretGuard` then **refuses to boot** rather than run on the dev-only
+  default secret (see the deploy-step note above).
+- `Environment=FIRECRAWL_BASE_URL` / `LLM_MODEL` — the non-secret knobs.
+  The model tag lives *here*, not in a committed `application.yml` default:
+  update this line (and `daemon-reload`) when the local model changes.
 - Linger is enabled, so it starts at boot and survives logout.
 
-Config comes from the jar's `application.yml` (Mongo URI, LLM endpoint, Firecrawl
-base URL, timeouts) — all with local defaults, so no environment files are
-needed right now. Add an `EnvironmentFile=` line if you ever externalize secrets.
+Remaining config comes from the jar's `application.yml` (Mongo URI, LLM
+endpoint fallback, timeouts) — all with local defaults.
 
 ---
 

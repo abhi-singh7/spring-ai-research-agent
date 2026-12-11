@@ -5,9 +5,11 @@ import com.researchagent.model.dto.ResearchRequest;
 import com.researchagent.model.dto.ResearchRoundNote;
 import com.researchagent.model.dto.ResearchRoundNote.SourceRef;
 import com.researchagent.model.dto.SubTopic;
+import com.researchagent.model.entity.LLMLogs;
 import com.researchagent.model.entity.ResearchSession;
 import com.researchagent.model.enums.ResearchStatus;
 import com.researchagent.model.enums.StepType;
+import com.researchagent.repository.LlmLogRepository;
 import com.researchagent.repository.ResearchSessionRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -16,6 +18,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,6 +49,9 @@ class OrchestratorPersistenceIntegrationTest {
     @Autowired
     private ResearchSessionRepository sessionRepo;
 
+    @Autowired
+    private LlmLogRepository llmLogRepository;
+
     @MockitoBean
     private LlmGateway llmGateway;
 
@@ -53,6 +59,72 @@ class OrchestratorPersistenceIntegrationTest {
     @BeforeEach
     void cleanDatabase() {
         sessionRepo.deleteAll();
+        llmLogRepository.deleteAll();
+    }
+
+    // ---------- post-review-hardening B9: owner-scoped history + delete cascade against real Mongo ----------
+
+    @Test
+    void ownedHistory_includesOwnAndLegacyUnowned_excludesForeign_newestFirst() {
+        ResearchSession mine = new ResearchSession();
+        mine.setTopic("mine old");
+        mine.setOwner("alice");
+        mine.setStatus(ResearchStatus.COMPLETED);
+        mine.setCreatedAt(LocalDateTime.now().minusDays(2));
+
+        ResearchSession legacy = new ResearchSession(); // no owner field at all — pre-ownership document
+        legacy.setTopic("legacy unowned");
+        legacy.setStatus(ResearchStatus.COMPLETED);
+        legacy.setCreatedAt(LocalDateTime.now().minusDays(1));
+
+        ResearchSession foreign = new ResearchSession();
+        foreign.setTopic("bob's");
+        foreign.setOwner("bob");
+        foreign.setStatus(ResearchStatus.COMPLETED);
+        foreign.setCreatedAt(LocalDateTime.now());
+
+        sessionRepo.saveAll(List.of(mine, legacy, foreign));
+
+        var page = sessionRepo.findOwnedByOrderByCreatedAtDesc("alice",
+                org.springframework.data.domain.PageRequest.of(0, 20));
+
+        // $in: [username, null] is the load-bearing clause: matches the owner AND missing-field docs.
+        assertEquals(2, page.getTotalElements());
+        assertEquals(List.of("legacy unowned", "mine old"),
+                page.getContent().stream().map(ResearchSession::getTopic).toList());
+    }
+
+    @Test
+    void deleteSession_removesItsLlmLogs() {
+        ResearchSession session = new ResearchSession();
+        session.setTopic("cascade target");
+        session.setStatus(ResearchStatus.COMPLETED);
+        ResearchSession saved = sessionRepo.save(session);
+        final UUID sessionId = saved.getId();
+
+        LLMLogs log1 = new LLMLogs();
+        log1.setSessionId(sessionId);
+        log1.setPrompt("p1");
+        log1.setCreatedAt(LocalDateTime.now());
+        LLMLogs log2 = new LLMLogs();
+        log2.setSessionId(sessionId);
+        log2.setPrompt("p2");
+        log2.setCreatedAt(LocalDateTime.now());
+        LLMLogs other = new LLMLogs(); // a different session's logs must survive
+        other.setSessionId(UUID.randomUUID());
+        other.setPrompt("other");
+        other.setCreatedAt(LocalDateTime.now());
+        llmLogRepository.saveAll(List.of(log1, log2, other));
+
+        ResearchSession deleted = orchestrator.deleteSession(sessionId);
+
+        assertNotNull(deleted);
+        assertTrue(sessionRepo.findById(sessionId).isEmpty());
+        // Only the cascade target's records are gone; the other session's log survives.
+        assertTrue(llmLogRepository.findAll().stream()
+                        .noneMatch(l -> sessionId.equals(l.getSessionId())),
+                "deleted session's llm_logs must be gone");
+        assertEquals(1, llmLogRepository.count(), "unrelated session's llm_logs must survive");
     }
 
     /** Planning (breakdown) output: a typed list of 2 sub-topics per the planner's structured-output schema. */

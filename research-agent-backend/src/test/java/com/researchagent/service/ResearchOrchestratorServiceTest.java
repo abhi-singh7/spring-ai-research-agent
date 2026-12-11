@@ -321,14 +321,15 @@ class ResearchOrchestratorServiceTest {
         ResearchSession s1 = createMockSession(id1, "Topic A");
         ResearchSession s2 = createMockSession(id2, "Topic B");
 
-        when(sessionRepo.findByIdWithSteps(id1)).thenReturn(s1);
-        when(sessionRepo.findByIdWithSteps(id2)).thenReturn(s2);
+        // ONE batched read for the whole batch (post-review-hardening B7) — not per-id findById.
+        when(sessionRepo.findAllById(List.of(id1, id2))).thenReturn(List.of(s1, s2));
 
         List<ResearchSession> result = service.deleteSessionsInBulk(List.of(id1, id2));
 
         assertThat(result).hasSize(2);
         // One atomic multi-delete of the whole validated batch (Mongo has no per-row rollback)
         verify(sessionRepo).deleteAllById(List.of(id1, id2));
+        verify(sessionRepo, never()).findByIdWithSteps(any(UUID.class));
     }
 
     @Test
@@ -341,8 +342,7 @@ class ResearchOrchestratorServiceTest {
         processingSession.setId(processingId);
         processingSession.setStatus(ResearchStatus.PROCESSING);
 
-        when(sessionRepo.findByIdWithSteps(validId)).thenReturn(validSession);
-        when(sessionRepo.findByIdWithSteps(processingId)).thenReturn(processingSession);
+        when(sessionRepo.findAllById(List.of(validId, processingId))).thenReturn(List.of(validSession, processingSession));
 
         assertThatThrownBy(() -> service.deleteSessionsInBulk(List.of(validId, processingId)))
             .isInstanceOf(IllegalStateException.class)
@@ -357,8 +357,8 @@ class ResearchOrchestratorServiceTest {
         UUID notFoundId = UUID.randomUUID();
         ResearchSession validSession = createMockSession(validId, "Topic A");
 
-        when(sessionRepo.findByIdWithSteps(validId)).thenReturn(validSession);
-        when(sessionRepo.findByIdWithSteps(notFoundId)).thenReturn(null);
+        // findAllById simply omits the missing id — the batched read is the single validation source.
+        when(sessionRepo.findAllById(List.of(validId, notFoundId))).thenReturn(List.of(validSession));
 
         assertThatThrownBy(() -> service.deleteSessionsInBulk(List.of(validId, notFoundId)))
             .isInstanceOf(IllegalStateException.class)
@@ -592,6 +592,153 @@ class ResearchOrchestratorServiceTest {
         s.setStatus(status);
         s.setContent(content);
         return s;
+    }
+
+    // ---------- wall-clock budget (post-review-hardening B6 / spec: "A session has a wall-clock budget") ----------
+
+    @Test
+    void processResumeAsync_budgetAlreadyExhausted_endsCancelledWithReasonWithoutResearch() {
+        // Spec scenario: a run past app.research.max-session-duration ends CANCELLED-with-a-reason
+        // (never FAILED) so resume's markResumableIfTerminal can continue it later.
+        UUID sessionId = UUID.randomUUID();
+        ResearchSession session = createMockSession(sessionId, "Test topic");
+        session.setStatus(ResearchStatus.PROCESSING);
+        session.addStep(breakdownStep("""
+                {"topic":"Test topic","subTopics":[
+                  {"id":1,"title":"Alpha","description":"d","searchQueries":["q"]}
+                ]}"""));
+        session.addStep(step(StepType.SUBTOPIC, 1, "FAILED", null));
+
+        when(sessionRepo.findByIdWithSteps(sessionId)).thenReturn(session);
+        when(sessionRepo.findById(sessionId)).thenReturn(Optional.of(session));
+        ResearchCancellationRegistry.CancellationHandle handle = mock(ResearchCancellationRegistry.CancellationHandle.class);
+        when(cancellationRegistry.register(sessionId)).thenReturn(handle);
+        // A negative budget = the deadline was already passed when the run started.
+        ReflectionTestUtils.setField(service, "maxSessionDuration", java.time.Duration.ofSeconds(-1));
+
+        service.processResumeAsync(sessionId);
+
+        // No research happened at all, and the run ended as a budget CANCELLED carrying its reason.
+        verify(llmGateway, never()).completeStructured(any(UUID.class), anyString(), anyString(), anyDouble(), any(Class.class));
+        verify(llmGateway, never()).streamComplete(any(UUID.class), anyString(), anyString(), anyDouble());
+        verify(sessionRepo).markCancelledIfProcessing(eq(sessionId), any(LocalDateTime.class),
+                argThat(reason -> reason != null && reason.contains("wall-clock budget")));
+    }
+
+    @Test
+    void researchRound_budgetExhaustedMidSubTopic_cancelsInsteadOfRunningTheNextRound() {
+        // Spec scenario, round-level: "When the pipeline checks its NEXT ROUND" — the budget must be
+        // enforced inside researchOneSubTopic's round loop (design.md §5: "checks elapsed time at the
+        // same place it checks round counts"), not only between sub-topics. Round 1 burns the budget;
+        // round 2 must never start and the session must end CANCELLED, not run to completion.
+        UUID sessionId = UUID.randomUUID();
+        ResearchSession session = createMockSession(sessionId, "Test topic");
+        session.setStatus(ResearchStatus.PROCESSING);
+        session.setMaxRounds(2);
+        session.addStep(breakdownStep("""
+                {"topic":"Test topic","subTopics":[
+                  {"id":1,"title":"Alpha","description":"d","searchQueries":["q"]}
+                ]}"""));
+        session.addStep(step(StepType.SUBTOPIC, 1, "FAILED", null));
+
+        when(sessionRepo.findByIdWithSteps(sessionId)).thenReturn(session);
+        when(sessionRepo.findById(sessionId)).thenReturn(Optional.of(session));
+        ResearchCancellationRegistry.CancellationHandle handle = mock(ResearchCancellationRegistry.CancellationHandle.class);
+        when(cancellationRegistry.register(sessionId)).thenReturn(handle);
+        // 30ms budget; round 1's LLM call burns 120ms of it, so the deadline has passed by round 2.
+        ReflectionTestUtils.setField(service, "maxSessionDuration", java.time.Duration.ofMillis(30));
+        ReflectionTestUtils.setField(service, "qualityEvalEnabled", false);
+        com.researchagent.model.dto.ResearchRoundNote shortNote = new com.researchagent.model.dto.ResearchRoundNote(
+                List.of("Too short to be covered."),
+                List.of(new com.researchagent.model.dto.ResearchRoundNote.SourceRef("A", "https://a.example/1")),
+                List.of("What about the rest?"));
+        when(llmGateway.completeStructured(eq(sessionId), anyString(), anyString(), anyDouble(), eq(com.researchagent.model.dto.ResearchRoundNote.class)))
+                .thenAnswer(inv -> {
+                    Thread.sleep(120);
+                    return shortNote;
+                });
+
+        service.processResumeAsync(sessionId);
+
+        // Exactly ONE round ran — the budget stopped the loop before round 2's LLM call.
+        verify(llmGateway, times(1)).completeStructured(eq(sessionId), anyString(), anyString(), anyDouble(), eq(com.researchagent.model.dto.ResearchRoundNote.class));
+        verify(sessionRepo).markCancelledIfProcessing(eq(sessionId), any(LocalDateTime.class),
+                argThat(reason -> reason != null && reason.contains("wall-clock budget")));
+    }
+
+    // ---------- coverage thresholds are config (spec: "Coverage heuristic is operator-tunable") ----------
+
+    @Test
+    void coverageThresholds_minSourcesLoweredToTwo_twoSourceNoteIsCoveredAndStopsAfterRoundOne() {
+        // Spec scenario: with app.research.coverage.min-sources: 2, a note citing 2 URLs is covered
+        // (with no open questions) WITHOUT recompiling — the sub-topic stops after a single round.
+        UUID sessionId = UUID.randomUUID();
+        ResearchSession session = resumeSessionWithOneFailedSubTopic(sessionId);
+        ReflectionTestUtils.setField(service, "minSourcesForCoverage", 2);
+        ReflectionTestUtils.setField(service, "defaultMaxIterations", 2);
+        ReflectionTestUtils.setField(service, "qualityEvalEnabled", false);
+        when(llmGateway.completeStructured(eq(sessionId), anyString(), anyString(), anyDouble(), eq(com.researchagent.model.dto.ResearchRoundNote.class)))
+                .thenReturn(longNoteWithSources(2));
+        when(llmGateway.streamComplete(eq(sessionId), anyString(), anyString(), anyDouble()))
+                .thenReturn(Flux.just("# Final Report"));
+
+        service.processResumeAsync(sessionId);
+
+        verify(llmGateway, times(1)).completeStructured(eq(sessionId), anyString(), anyString(), anyDouble(), eq(com.researchagent.model.dto.ResearchRoundNote.class));
+    }
+
+    @Test
+    void coverageThresholds_defaultThree_twoSourceNoteIsNotCovered_andIterationContinues() {
+        // Same note under the default min-sources: 3 is NOT covered — iteration must keep going
+        // (open questions notwithstanding) up to the requested depth. The dial is real config.
+        UUID sessionId = UUID.randomUUID();
+        ResearchSession session = resumeSessionWithOneFailedSubTopic(sessionId);
+        ReflectionTestUtils.setField(service, "defaultMaxIterations", 2);
+        ReflectionTestUtils.setField(service, "qualityEvalEnabled", false);
+        when(llmGateway.completeStructured(eq(sessionId), anyString(), anyString(), anyDouble(), eq(com.researchagent.model.dto.ResearchRoundNote.class)))
+                .thenReturn(longNoteWithSources(2));
+        when(llmGateway.streamComplete(eq(sessionId), anyString(), anyString(), anyDouble()))
+                .thenReturn(Flux.just("# Final Report"));
+
+        service.processResumeAsync(sessionId);
+
+        verify(llmGateway, times(2)).completeStructured(eq(sessionId), anyString(), anyString(), anyDouble(), eq(com.researchagent.model.dto.ResearchRoundNote.class));
+    }
+
+    /** A PROCESSING session with a 1-sub-topic plan whose only sub-topic step is FAILED (re-research due). */
+    private ResearchSession resumeSessionWithOneFailedSubTopic(UUID sessionId) {
+        ResearchSession session = createMockSession(sessionId, "Test topic");
+        session.setStatus(ResearchStatus.PROCESSING);
+        session.addStep(breakdownStep("""
+                {"topic":"Test topic","subTopics":[
+                  {"id":1,"title":"Alpha","description":"d","searchQueries":["q"]}
+                ]}"""));
+        session.addStep(step(StepType.SUBTOPIC, 1, "FAILED", null));
+
+        when(sessionRepo.findByIdWithSteps(sessionId)).thenReturn(session);
+        when(sessionRepo.findById(sessionId)).thenReturn(Optional.of(session));
+        ResearchCancellationRegistry.CancellationHandle handle = mock(ResearchCancellationRegistry.CancellationHandle.class);
+        when(cancellationRegistry.register(sessionId)).thenReturn(handle);
+        when(sessionRepo.save(any(ResearchSession.class))).thenAnswer(inv -> inv.getArgument(0));
+        return session;
+    }
+
+    /**
+     * A round note that clears min-note-length (>= 400 chars) citing exactly {@code n} distinct URLs
+     * and reports no open questions — so ONLY the min-sources dial decides coverage for it.
+     */
+    private com.researchagent.model.dto.ResearchRoundNote longNoteWithSources(int n) {
+        StringBuilder findings = new StringBuilder();
+        for (int i = 0; i < 6; i++) {
+            findings.append("Finding line ").append(i)
+                    .append(" that pads the note well past the four-hundred-character coverage floor ")
+                    .append("so the length half of the heuristic is satisfied regardless of the dial.\n");
+        }
+        List<com.researchagent.model.dto.ResearchRoundNote.SourceRef> sources = new java.util.ArrayList<>();
+        for (int i = 1; i <= n; i++) {
+            sources.add(new com.researchagent.model.dto.ResearchRoundNote.SourceRef("Src" + i, "https://example.com/" + i));
+        }
+        return new com.researchagent.model.dto.ResearchRoundNote(List.of(findings.toString()), sources, List.of("none"));
     }
 
     private ResearchStep breakdownStep(String content) {
