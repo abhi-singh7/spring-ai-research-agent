@@ -1,9 +1,10 @@
-import { Component, ElementRef, afterNextRender, input, signal, computed, viewChild } from '@angular/core';
+import { Component, ElementRef, afterNextRender, inject, input, signal, computed, viewChild } from '@angular/core';
 import { MatCardModule } from '@angular/material/card';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MarkdownModule } from 'ngx-markdown';
 import { extractToc, normalizeHeadingText, withCitationChips, TocEntry } from '../../utils/report-toc';
+import { ResearchService } from '../../../core/services/research.service';
 
 type FontSize = 'sm' | 'md' | 'lg';
 
@@ -54,8 +55,11 @@ const LS_SERIF = 'ra.report.serif';
         </mat-card-header>
         <mat-card-content class="report-content">
           <!-- Plain div wrapper: Angular 20 viewChild on a COMPONENT element returns the
-               component instance, not an ElementRef — we need the DOM node to sync heading ids. -->
-          <div #mdHost>
+               component instance, not an ElementRef — we need the DOM node to sync heading ids.
+               role=region + label gives screen readers a named landmark for the report (C6);
+               no aria-live here — the whole report is far too chatty for live announcements,
+               the progress placeholder carries the live region instead. -->
+          <div #mdHost role="region" [attr.aria-label]="researchService.ariaLabelFor('report')">
             <markdown class="report-doc" [data]="renderedContent()" (ready)="onMarkdownReady()"></markdown>
           </div>
         </mat-card-content>
@@ -133,6 +137,7 @@ export class ReportViewerComponent {
   readonly fontSizePx = computed(() => FONT_PX[this.fontSize()]);
   readonly progressVisible = computed(() => this.progress() > 0.005 && this.progress() < 0.995);
 
+  readonly researchService = inject(ResearchService);
   private headingEls: HTMLElement[] = [];
   private lastSyncedContent = '\u0000'; // force first sync
   private scrollRaf = 0;

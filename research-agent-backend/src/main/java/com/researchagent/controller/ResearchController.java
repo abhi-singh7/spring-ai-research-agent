@@ -178,7 +178,12 @@ public class ResearchController {
     @DeleteMapping("/{sessionId}")
     public ResponseEntity<Void> cancelResearch(@PathVariable UUID sessionId) {
         ResearchSession session = ownResearch(sessionId);
-        if (session == null || !session.getStatus().name().equals("PROCESSING")) {
+        if (session == null) {
+            // Missing OR foreign — invisible, never 403 (openspec/changes/session-ownership).
+            return ResponseEntity.notFound().build();
+        }
+        if (!session.getStatus().name().equals("PROCESSING")) {
+            // Owned but nothing to cancel.
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
         }
         log.info("Cancelling research session {}", sessionId);
@@ -342,8 +347,12 @@ public class ResearchController {
     @GetMapping("/{sessionId}/report")
     public ResponseEntity<String> getReport(@PathVariable UUID sessionId) {
         ResearchSession session = ownResearch(sessionId);
-        if (session == null || !"COMPLETED".equals(session.getStatus().name())) {
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Session not found or not completed");
+        if (session == null) {
+            // Missing OR foreign — invisible, never 403 (openspec/changes/session-ownership).
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Session not found");
+        }
+        if (!"COMPLETED".equals(session.getStatus().name())) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Session not completed");
         }
 
         String report = session.getFinalReport();

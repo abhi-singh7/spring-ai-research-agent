@@ -145,6 +145,22 @@ Correct the review's earlier claim in passing: the *old* unit text that document
 all, which is a stronger version of the same finding (the deployment has no tuning surface
 and `JWT_SECRET`/`LLM_MODEL`/`FIRECRAWL_BASE_URL` always take their defaults).
 
+### Quality-gate calibration (D4) — measured, decision: keep `min-score: 6`
+
+`llm_logs` (prod DB, at implementation time) contains 5 QUALITY_EVAL round responses.
+Extracted `overallScore` distribution:
+
+| scores | min | median | max | below current threshold (6) |
+|--------|-----|--------|-----|------------------------------|
+| 8, 9, 9, 9, 9 | 8.0 | 9.0 | 9.0 | 0 / 5 |
+
+Decision: **keep 6**. Rationale: n=5 is too thin to raise a threshold on a model that
+grades its own reports (a local model scoring its own synthesis 8–9 tells us little about
+what a *bad* report scores), and raising it on self-praising scores risks turning the
+supplementary-research loop into a near-perpetual re-run. The measured cluster does prove
+the current threshold is not a false-positive machine. Revisit when n ≥ 20 with at least
+one observed sub-8 session to characterize the low tail.
+
 ## Consequences
 
 - Boot can now fail loudly where it previously ran insecurely; the deploy workflow must

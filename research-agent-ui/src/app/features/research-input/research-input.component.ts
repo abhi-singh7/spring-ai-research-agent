@@ -159,10 +159,9 @@ import { ResearchService } from '../../core/services/research.service';
       --mat-expansion-container-background-color: transparent;
       --mat-expansion-container-shape: 12px;
     }
-    .advanced-panel mat-expansion-panel-header {
-      --mdc-filled-height: 48px;
-      --mdc-filled-shape-size: 12px;
-    }
+    /* (post-review-hardening C2) The expansion header's height/shape come from the theme's
+       expansion tokens set above — the removed "mdc-filled-height"/"mdc-filled-shape-size"
+       names exist in no Material release and were silent no-ops. */
     .advanced-options { display: flex; justify-content: space-between; margin-bottom: 16px; gap: 8px; }
 
     /* Submit button */

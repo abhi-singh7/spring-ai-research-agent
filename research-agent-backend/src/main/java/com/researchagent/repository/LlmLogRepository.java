@@ -14,7 +14,10 @@ public interface LlmLogRepository extends MongoRepository<LLMLogs, String> {
     /** All LLM calls made during one research session, in call order. */
     List<LLMLogs> findBySessionIdOrderByCreatedAtAsc(UUID sessionId);
 
-    long countBySessionId(UUID sessionId);
-
-    void deleteBySessionId(UUID sessionId);
+    /**
+     * Drop one session's log records on session deletion. Returns the number of removed documents —
+     * the delete-time cascade uses this count directly instead of paying for a separate countBy scan
+     * (openspec/changes/post-review-hardening B8).
+     */
+    long deleteBySessionId(UUID sessionId);
 }

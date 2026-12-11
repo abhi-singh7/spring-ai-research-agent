@@ -28,6 +28,7 @@ import org.springframework.stereotype.Service;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -55,9 +56,15 @@ public class ResearchOrchestratorService {
     private static final int MAX_LLM_ATTEMPTS = 3;
     private static final long RETRY_BACKOFF_MILLIS = 500;
 
-    /** Coverage heuristic — a sub-topic is considered covered once its note cites >= MIN_SOURCES_FOR_COVERAGE distinct URLs and has substantive length. */
-    private static final int MIN_SOURCES_FOR_COVERAGE = 3;
-    private static final int MIN_NOTE_LENGTH_FOR_COVERAGE = 400;
+    /**
+     * Coverage heuristic defaults — a sub-topic counts as covered once its note cites at least
+     * {@code min-sources} distinct URLs and is at least {@code min-note-length} chars long. Both are
+     * deployment-tunable via {@code app.research.coverage.*} (openspec/changes/post-review-hardening
+     * B5); the stop rule that combines coverage with open questions is described once, in
+     * openspec/changes/honest-round-iteration/.
+     */
+    static final int DEFAULT_MIN_SOURCES_FOR_COVERAGE = 3;
+    static final int DEFAULT_MIN_NOTE_LENGTH_FOR_COVERAGE = 400;
 
     /**
      * Hard ceilings on the per-request research knobs. A caller asking for 200 sub-topics would otherwise
@@ -73,6 +80,23 @@ public class ResearchOrchestratorService {
     /** Fallback for the iterative research rounds when the request does not specify maxIterations. */
     @Value("${app.research.default-max-iterations:3}")
     private int defaultMaxIterations;
+
+    /** Coverage thresholds backing {@link #isCovered} — field-initialized to the documented defaults. */
+    @Value("${app.research.coverage.min-sources:3}")
+    private int minSourcesForCoverage = DEFAULT_MIN_SOURCES_FOR_COVERAGE;
+
+    @Value("${app.research.coverage.min-note-length:400}")
+    private int minNoteLengthForCoverage = DEFAULT_MIN_NOTE_LENGTH_FOR_COVERAGE;
+
+    /**
+     * Per-RUN wall-clock budget (openspec/changes/post-review-hardening B6): the deadline is computed
+     * when a pipeline starts and checked where round counts are checked — before each sub-topic AND
+     * before each research round ({@code researchOneSubTopic}). A run past it ends as a resumable
+     * CANCELLED (not FAILED) so {@code resume} can continue. The stale-session sweeper stays crash
+     * recovery; this is the honest "I decided to stop" path.
+     */
+    @Value("${app.research.max-session-duration:PT30M}")
+    private Duration maxSessionDuration = Duration.ofMinutes(30);
 
     /** Quality gate: run a structured LLM evaluation before final report generation. */
     @Value("${app.research.quality-eval.enabled:true}")
@@ -257,6 +281,9 @@ public class ResearchOrchestratorService {
                     : clampSubTopicCount(request.getSubTopicCount());
             int maxRounds = session.getMaxRounds() != null ? session.getMaxRounds()
                     : clampMaxRounds(request.getMaxIterations());
+            // Per-run wall-clock budget (B6): computed at pipeline start, not from session.createdAt —
+            // a resumed run gets a fresh budget, an old session must not be born over-budget.
+            LocalDateTime budgetDeadline = LocalDateTime.now().plus(maxSessionDuration);
 
             // --- Step 1: Break down topic into sub-topics, each with planned search queries ---
             PlanResult plan = planBreakdown(handle, sessionId, request.getTopic(), subTopicCount);
@@ -277,16 +304,23 @@ public class ResearchOrchestratorService {
             LinkedHashMap<String, String> aggregatedSources = new LinkedHashMap<>(); // normalized URL -> "Title — URL" line
 
             for (int i = 0; i < plan.topics().size(); i++) {
+                if (LocalDateTime.now().isAfter(budgetDeadline)) {
+                    endOnBudgetExhaustion(sessionId);
+                    return;
+                }
                 SubTopic subTopic = plan.topics().get(i);
                 try {
                     handle.ensureActive(); // checkpoint before each sub-topic round batch
-                    ResearchRoundResult roundResult = researchOneSubTopic(handle, sessionId, subTopic, maxRounds);
+                    ResearchRoundResult roundResult = researchOneSubTopic(handle, sessionId, subTopic, maxRounds, budgetDeadline);
                     findingsBlocks.add(buildFindingBlock(i + 1, subTopic.title(), "COMPLETED", roundResult.note()));
                     aggregatedSources.putAll(roundResult.sourcesByUrl());
 
                     ResearchStep subtopicStep = saveStep(session, i + 1, StepType.SUBTOPIC, "COMPLETED", roundResult.note());
                     session.addStep(subtopicStep);
                     streamService.sendProgress(sessionId, "Completed research on: " + subTopic.title());
+                } catch (BudgetExceededException e) {
+                    endOnBudgetExhaustion(sessionId); // budget is not a sub-topic failure — end the whole run
+                    return;
                 } catch (ResearchCancelledException e) {
                     throw e; // user cancellation is not a sub-topic failure — stop the whole run
                 } catch (Exception e) {
@@ -405,11 +439,17 @@ public class ResearchOrchestratorService {
             // re-applies the 1..MAX_ROUNDS ceiling (documents can be hand-edited) and covers legacy documents
             // that never recorded a depth.
             int maxRounds = clampMaxRounds(session.getMaxRounds());
+            // Fresh budget for the resumed run (B6) — same semantics as the fresh-run path.
+            LocalDateTime budgetDeadline = LocalDateTime.now().plus(maxSessionDuration);
             List<String> findingsBlocks = new ArrayList<>();
             List<String> failedSubTopics = new ArrayList<>();
             LinkedHashMap<String, String> aggregatedSources = new LinkedHashMap<>(); // normalized URL -> "Title — URL" line
 
             for (int i = 0; i < planTopics.size(); i++) {
+                if (LocalDateTime.now().isAfter(budgetDeadline)) {
+                    endOnBudgetExhaustion(sessionId);
+                    return;
+                }
                 SubTopic subTopic = planTopics.get(i);
                 try {
                     handle.ensureActive(); // checkpoint before each sub-topic round batch
@@ -424,12 +464,15 @@ public class ResearchOrchestratorService {
                         collectSourceInfo(reusedNote, aggregatedSources);
                         streamService.sendProgress(sessionId, "Resuming: reusing completed research on " + subTopic.title());
                     } else {
-                        ResearchRoundResult roundResult = researchOneSubTopic(handle, sessionId, subTopic, maxRounds);
+                        ResearchRoundResult roundResult = researchOneSubTopic(handle, sessionId, subTopic, maxRounds, budgetDeadline);
                         findingsBlocks.add(buildFindingBlock(i + 1, subTopic.title(), "COMPLETED", roundResult.note()));
                         aggregatedSources.putAll(roundResult.sourcesByUrl());
                         upsertSubTopicStep(session, i + 1, "COMPLETED", roundResult.note());
                         streamService.sendProgress(sessionId, "Completed research on: " + subTopic.title());
                     }
+                } catch (BudgetExceededException e) {
+                    endOnBudgetExhaustion(sessionId); // budget is not a sub-topic failure — end the whole run
+                    return;
                 } catch (ResearchCancelledException e) {
                     throw e; // user cancellation is not a sub-topic failure — stop the whole run
                 } catch (Exception e) {
@@ -680,11 +723,18 @@ public class ResearchOrchestratorService {
     // ==================== STEP 2: ITERATIVE SUB-TOPIC RESEARCH ====================
 
     private ResearchRoundResult researchOneSubTopic(ResearchCancellationRegistry.CancellationHandle handle,
-                                                   UUID sessionId, SubTopic subTopic, int maxRounds) {
+                                                   UUID sessionId, SubTopic subTopic, int maxRounds,
+                                                   LocalDateTime budgetDeadline) {
         StringBuilder note = new StringBuilder();
         LinkedHashMap<String, String> sourcesByUrl = new LinkedHashMap<>(); // normalized URL -> "Title — URL" line
 
         for (int round = 1; round <= maxRounds; round++) {
+            // Budget check where the round count is checked (openspec/changes/post-review-hardening B6,
+            // design.md §5): a round past the deadline must not start — the exception propagates to the
+            // sub-topic loops, which end the run as a resumable CANCELLED.
+            if (LocalDateTime.now().isAfter(budgetDeadline)) {
+                throw new BudgetExceededException();
+            }
             handle.ensureActive(); // checkpoint before each research round
             streamService.sendProgress(sessionId,
                     maxRounds > 1
@@ -731,7 +781,7 @@ public class ResearchOrchestratorService {
     }
 
     private boolean isCovered(String note, int distinctSourceCount) {
-        return note.length() >= MIN_NOTE_LENGTH_FOR_COVERAGE && distinctSourceCount >= MIN_SOURCES_FOR_COVERAGE;
+        return note.length() >= minNoteLengthForCoverage && distinctSourceCount >= minSourcesForCoverage;
     }
 
     /**
@@ -1317,6 +1367,30 @@ public class ResearchOrchestratorService {
         return sessionRepo.findByIdWithSteps(sessionId);
     }
 
+    /** Thrown inside the round loop when the per-run wall-clock budget is exhausted (B6). Not a failure. */
+    private static class BudgetExceededException extends RuntimeException {
+        BudgetExceededException() {
+            super("Research wall-clock budget exhausted", null, false, false);
+        }
+    }
+
+    /**
+     * End a run that exceeded its wall-clock budget (B6) as CANCELLED — not FAILED — so
+     * {@code markResumableIfTerminal} accepts it and {@code resume} continues from the stored steps.
+     * The conditional update only applies while the document is still PROCESSING, so a run that a
+     * concurrent user-cancel or completion already moved to a terminal state is never clobbered.
+     */
+    private void endOnBudgetExhaustion(UUID sessionId) {
+        String reason = "Research wall-clock budget (" + maxSessionDuration
+                + ") exceeded — stopped before all sub-topics finished. Resume to continue.";
+        log.warn("Session {}: {}", sessionId, reason);
+        int marked = sessionRepo.markCancelledIfProcessing(sessionId, LocalDateTime.now(), reason);
+        if (marked == 0) {
+            log.info("Budget-exhaustion cancel of {} lost the race to a terminal state", sessionId);
+        }
+        streamService.sendProgress(sessionId, reason);
+    }
+
     /**
      * Cancel a running research session.
      *
@@ -1506,7 +1580,7 @@ public class ResearchOrchestratorService {
             throw new IllegalStateException("Cannot delete a processing research session. Use the cancel endpoint instead.");
         }
         sessionRepo.deleteById(sessionId);
-        cascadeSessionArtifacts(sessionId);
+        deleteSessionLlmLogs(sessionId);
         log.info("Deleted research session: {}", sessionId);
         return session;
     }
@@ -1514,17 +1588,18 @@ public class ResearchOrchestratorService {
     /**
      * Drop the session's LLM call records. They are keyed only by {@code sessionId} and are never read back
      * once the session is gone, so keeping them would grow {@code llm_logs} forever (prompt + response text
-     * per model round). Failures are swallowed: deleting history must not fail because of log cleanup.
+     * per model round). One delete, no prior {@code countBy} — the delete's own return value is the count
+     * (openspec/changes/post-review-hardening B8). Failures are swallowed: deleting history must not fail
+     * because of log cleanup.
      */
-    private void cascadeSessionArtifacts(UUID sessionId) {
+    private void deleteSessionLlmLogs(UUID sessionId) {
         try {
-            long removed = llmLogRepository.countBySessionId(sessionId);
-            llmLogRepository.deleteBySessionId(sessionId);
+            long removed = llmLogRepository.deleteBySessionId(sessionId);
             if (removed > 0) {
                 log.debug("Removed {} llm_logs records for deleted session {}", removed, sessionId);
             }
         } catch (Exception e) {
-            log.warn("Failed to cascade llm_logs for session {}: {}", sessionId, e.getMessage());
+            log.warn("Failed to delete llm_logs for session {}: {}", sessionId, e.getMessage());
         }
     }
 
@@ -1538,27 +1613,32 @@ public class ResearchOrchestratorService {
      * @return list of deleted sessions (always the full list if this method succeeds)
      */
     public List<ResearchSession> deleteSessionsInBulk(List<UUID> sessionIds) {
+        // ONE batched read for the whole batch instead of 2 × per-id findById (openspec/changes/
+        // post-review-hardening B7). All-or-nothing semantics unchanged: standalone Mongo has no
+        // multi-document transactions, so the guarantee relies on this up-front validation.
+        Map<UUID, ResearchSession> found = new HashMap<>();
+        for (ResearchSession s : sessionRepo.findAllById(sessionIds)) {
+            found.put(s.getId(), s);
+        }
+
         // Validate all sessions first — if any fail validation, reject entire batch (rollback behavior)
         for (UUID id : sessionIds) {
-            ResearchSession session = getResearch(id);
+            ResearchSession session = found.get(id);
             if (session == null || "PROCESSING".equals(session.getStatus().name())) {
                 throw new IllegalStateException("Cannot delete session: " + id + (session == null ? " (not found)" : " — is still processing"));
             }
         }
 
-        // All validations passed — proceed with batch deletion
+        // All validations passed — proceed with batch deletion, in the requested order
         List<ResearchSession> sessions = new java.util.ArrayList<>();
         for (UUID id : sessionIds) {
-            ResearchSession session = getResearch(id);
-            if (session != null && !"PROCESSING".equals(session.getStatus().name())) {
-                sessions.add(session);
-            }
+            sessions.add(found.get(id));
         }
 
         List<UUID> idsToDelete = sessions.stream().map(ResearchSession::getId).toList();
         if (!idsToDelete.isEmpty()) {
             sessionRepo.deleteAllById(idsToDelete); // embedded steps go away with their session document
-            idsToDelete.forEach(this::cascadeSessionArtifacts);
+            idsToDelete.forEach(this::deleteSessionLlmLogs);
             log.info("Deleted {} research sessions in bulk: {}", idsToDelete.size(), idsToDelete);
         }
 

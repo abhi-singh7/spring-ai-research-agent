@@ -279,6 +279,37 @@ export class ResearchService {
     }
   }
 
+  // ---------- a11y contract (post-review-hardening C6) ----------
+
+  /**
+   * One vocabulary for live-region labels, shared by the DOM containers (step list, report
+   * host, progress placeholder) so the a11y contract has a single source of truth instead
+   * of hand-written strings scattered across templates.
+   */
+  ariaLabelFor(kind: 'steps' | 'report' | 'progress'): string {
+    return {
+      steps: 'Research steps',
+      report: 'Research report',
+      progress: 'Research progress'
+    }[kind];
+  }
+
+  /**
+   * Hover affordance for a session status chip: what the user can actually do with the
+   * session in this state. One vocabulary shared by the active-research and history-detail
+   * views (and asserted for every ResearchStatus the backend can emit — C8).
+   */
+  statusHint(status: string): string {
+    const hints: Record<string, string> = {
+      PENDING: 'Queued — the pipeline has not started yet',
+      PROCESSING: 'Research running — steps and live report appear below',
+      COMPLETED: 'Report available',
+      FAILED: 'Failed — resume this session to run it again',
+      CANCELLED: 'Cancelled — resume this session to run it again'
+    };
+    return hints[status] || status;
+  }
+
   // Stall detection: if no REPORT_CHUNK arrives within 90s of report start, force completion via polling
   private startStallTimer(sessionId: string): void {
     this.clearStallTimer();
@@ -554,7 +585,17 @@ export class ResearchService {
     }
   }
 
-  /** Create or update the per-sub-topic step identified by its title (case-insensitive). */
+  /**
+   * Create or update the per-sub-topic step for {@code title} (post-review-hardening C7).
+   *
+   * <p>Identity order: (1) exact title match (case-insensitive) — covers live runs where the row was
+   * created from an earlier "Researching:" event for the same sub-topic; (2) an unused
+   * <em>placeholder</em> row (a seeded "Sub-topic N" whose status is FAILED/PENDING) — resume seeds
+   * generic rows from the stored steps and the SSE events only carry the title text (no step id on
+   * the wire), so the placeholder being re-researched is the stable identity; consuming exactly one
+   * placeholder per event keeps the row count at the planned sub-topic count. (3) append — fresh runs.
+   * Regression this fixes: every resumed sub-topic appended a DUPLICATE row next to its seeded one.</p>
+   */
   private upsertSubTopicStep(title: string, status: ResearchModels.ResearchStep['status'], description?: string): void {
     const steps = this.researchSteps();
     const idx = steps.findIndex(s => s.name.trim().toLowerCase() === title.toLowerCase());
@@ -562,12 +603,20 @@ export class ResearchService {
       this._researchStepsSignal.update(prev => prev.map((s, i) =>
         i === idx ? { ...s, status, description: description ?? s.description } : s
       ));
-    } else {
-      this._researchStepsSignal.update(prev => [
-        ...prev,
-        { stepNumber: prev.length + 1, name: title, status, description: description ?? '' }
-      ]);
+      return;
     }
+    const placeholderIdx = steps.findIndex(s =>
+      /^Sub-topic(?: \d+)?$/.test(s.name.trim()) && (s.status === 'FAILED' || s.status === 'PENDING'));
+    if (placeholderIdx >= 0) {
+      this._researchStepsSignal.update(prev => prev.map((s, i) =>
+        i === placeholderIdx ? { ...s, name: title, status, description: description ?? '' } : s
+      ));
+      return;
+    }
+    this._researchStepsSignal.update(prev => [
+      ...prev,
+      { stepNumber: prev.length + 1, name: title, status, description: description ?? '' }
+    ]);
   }
 
   private handleStepComplete(event: ResearchModels.StepCompleteSseEvent): void {

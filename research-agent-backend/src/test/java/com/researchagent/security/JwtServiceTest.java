@@ -65,8 +65,15 @@ class JwtServiceTest {
         // A verifier with a different secret must reject the token
         assertThrows(InvalidTokenException.class, () -> otherSecret.validate(token));
 
-        // Flipping one character of the signature segment must also fail
-        String tampered = token.substring(0, token.length() - 1) + (token.endsWith("A") ? "B" : "A");
+        // Flipping one character of the signature segment must also fail. Tamper the FIRST
+        // signature character, not the last: in base64url the final character can carry ignored
+        // padding bits (256 key bits ≠ whole characters), so flipping it was a no-op for some
+        // randomly-nanced tokens — a latent flake. Interior characters are always significant.
+        int sigStart = token.lastIndexOf('.') + 1;
+        String firstSigChar = String.valueOf(token.charAt(sigStart));
+        String tampered = token.substring(0, sigStart)
+                + (firstSigChar.equals("A") ? "B" : "A")
+                + token.substring(sigStart + 1);
         assertThrows(InvalidTokenException.class, () -> issuer.validate(tampered));
     }
 

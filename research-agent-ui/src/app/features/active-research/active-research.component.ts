@@ -72,9 +72,11 @@ import { trigger, transition, style, animate } from '@angular/animations';
         <!-- Step-by-step progress -->
         <step-list [steps]="researchSteps()" [activeStepIndex]="activeStepIndex()"></step-list>
 
-        <!-- Streaming content placeholder while waiting for first chunks -->
+        <!-- Streaming content placeholder while waiting for first chunks.
+             The live region of the live view (C6): announces the wait state politely. -->
         @if (shouldDisplayStreamingContent() && !streamingContent()) {
-          <mat-card class="streaming-placeholder" [@fadeIn]>
+          <mat-card class="streaming-placeholder" [@fadeIn] role="status" aria-live="polite"
+                    [attr.aria-label]="researchService.ariaLabelFor('progress')">
             <mat-progress-spinner class="placeholder-spinner" mode="indeterminate" diameter="20" strokeWidth="3" />
             <p>Gathering findings...</p>
           </mat-card>
@@ -182,7 +184,7 @@ import { trigger, transition, style, animate } from '@angular/animations';
 export class ActiveResearchComponent implements OnInit, OnDestroy {
 
   private route = inject(ActivatedRoute);
-  private researchService = inject(ResearchService);
+  researchService = inject(ResearchService);
 
   sessionId!: string;
   resuming = signal(false);
@@ -234,16 +236,10 @@ export class ActiveResearchComponent implements OnInit, OnDestroy {
     return labels[status] || status;
   }
 
-  /** Hover affordance for the status chip: what the user can actually do with this session. */
+  /** Hover affordance for the status chip — vocabulary lives in the service so it is
+   *  shared with history-detail and unit-testable (post-review-hardening C8). */
   statusHint(status: string): string {
-    const hints: Record<string, string> = {
-      PENDING: 'Queued — the pipeline has not started yet',
-      PROCESSING: 'Research running — steps and live report appear below',
-      COMPLETED: 'Report available',
-      FAILED: 'Failed — resume this session to run it again',
-      CANCELLED: 'Cancelled — resume this session to run it again'
-    };
-    return hints[status] || status;
+    return this.researchService.statusHint(status);
   }
 
   private loadSession(): void {

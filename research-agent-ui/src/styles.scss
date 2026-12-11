@@ -216,13 +216,24 @@ $theme-dark: mat.define-theme((
   --rp-easing-swift-out: cubic-bezier(0.25, 0.8, 0.25, 1); /* $swift-ease-out-timing-function */
 }
 
-/* Motion is token driven, so reduced motion is one rule for the whole app. */
+/* Motion is token driven, so reduced motion is one rule for the whole app. The second
+   half (post-review-hardening C4) also clamps the CSS animations/transitions that do NOT
+   read the tokens — the hand-written keyframes (fadeIn / pulse-chip /
+   progress-gradient) and any stray transitions — so the claim "reduced motion covers
+   the app" is actually true. Angular's @animate triggers run through the Web Animations
+   API, which CSS cannot reach; those are short one-shot opacity/translate fades on
+   page enter, deliberately left alone (kept decision, see the change's design note). */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --rp-motion-quick: 0ms;
     --rp-motion-fast: 0ms;
     --rp-motion-standard: 0ms;
     --rp-motion-slow: 0ms;
+  }
+  *, *::before, *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
   }
 }
 
@@ -414,6 +425,16 @@ code {
 .success-snackbar::ng-deep .mdc-button__label,
 .error-snackbar::ng-deep .mdc-button__label {
   color: var(--rp-on-surface);
+}
+
+/* Dialog surface shape — post-review-hardening C10: the shape goes through Material's own
+   custom property (the .mat-mdc-dialog-surface reads border-radius from it), replacing the
+   `!important` overrides that used to sit in the delete-dialog component. Padding needs no
+   override: Material's default --mat-dialog-content-padding is already 20px 24px. The old
+   `overflow: visible` was dead code — it targeted `.mat-dialog-container`, a class that does
+   not exist (the real one is `.mat-mdc-dialog-container`), so nothing was ever un-clipped by it. */
+mat-dialog-container {
+  --mdc-dialog-container-shape: 12px;
 }
 
 /* Print: clean paper layout for reports */

@@ -49,14 +49,15 @@ class ResearchControllerCancelResearchTest {
     }
 
     @Test
-    void cancelResearch_shouldReturn400WhenSessionNotFound() throws Exception {
-        // Given: session does not exist
+    void cancelResearch_shouldReturn404WhenSessionNotFound() throws Exception {
+        // Given: session does not exist — missing and foreign sessions share one 404 vocabulary
+        // (openspec/changes/post-review-hardening A6).
         UUID nonExistentId = UUID.randomUUID();
         when(orchestratorService.getResearch(any(UUID.class))).thenReturn(null);
 
-        // When + Then: returns 400 Bad Request (session is null)
+        // When + Then: 404 — cancelling something invisible is a miss, not a bad request
         mockMvc.perform(delete("/api/research/{sessionId}", nonExistentId))
-            .andExpect(status().isBadRequest());
+            .andExpect(status().isNotFound());
 
         verify(orchestratorService, never()).cancelResearch(any(UUID.class));
     }

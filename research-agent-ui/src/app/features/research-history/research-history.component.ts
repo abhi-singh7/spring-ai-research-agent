@@ -49,7 +49,9 @@ import { MatBadgeModule } from '@angular/material/badge';
       color: var(--mdc-dialog-supporting-text-color) !important;
       padding-left: 6px !important;
     }
-    .mat-dialog-container { border-radius: 12px !important; padding: 24px !important; overflow: visible !important; }
+    /* Dialog shape/padding: Material's own tokens, set globally in styles.scss
+       (--mdc-dialog-container-shape). The removed mat-dialog-container !important rule
+       matched nothing (wrong class name + view encapsulation) — post-review-hardening C10. */
   `]
 })
 class DeleteConfirmationDialogComponent {
@@ -383,7 +385,8 @@ interface DeleteConfirmData {
 
     /* ---- Fade-in animation (CSS-only, no Angular animation module dependency) ---- */
     .fade-in {
-      animation: fadeIn 0.25s ease-out both;
+      /* Duration is the motion token (C4) — reduced motion zeroes it via styles.scss. */
+      animation: fadeIn var(--rp-motion-standard) ease-out both;
     }
     @keyframes fadeIn {
       from { opacity: 0; transform: translateY(-8px); }
